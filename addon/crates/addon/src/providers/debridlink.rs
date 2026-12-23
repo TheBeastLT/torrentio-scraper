@@ -33,6 +33,7 @@ const LIMITS_EXCEEDED: &[&str] = &[
     "maxTransfer",
     "floodDetected",
 ];
+const INFRINGING_FILE: &str = "infringingFile";
 const TORRENT_TOO_BIG: &str = "torrentTooBig";
 const FAILED_OPENING: &str = "notAddTorrent";
 const BAD_TOKEN: &str = "badToken";
@@ -202,6 +203,11 @@ fn static_for_error(error: &MochError, params: &ResolveParams) -> MochResult<Res
     let in_codes = |codes: &[&str]| code.is_some_and(|code| codes.contains(&code));
     let rules = [
         Rule::new(in_codes(ACCESS_DENIED), StaticResponse::FailedAccess, "Access denied to DebridLink {}"),
+        Rule::new(
+            in_codes(&[INFRINGING_FILE]),
+            StaticResponse::FailedInfringement,
+            "Infringing file removed from DebridLink {}",
+        ),
         Rule::new(in_codes(LIMITS_EXCEEDED), StaticResponse::LimitsExceeded, "Limits exceeded in DebridLink {}"),
         Rule::new(in_codes(&[TORRENT_TOO_BIG]), StaticResponse::FailedTooBig, "Torrent too big for DebridLink {}"),
         Rule::new(in_codes(&[FAILED_OPENING]), StaticResponse::FailedOpening, "Failed DebridLink opening torrent {}"),
@@ -330,6 +336,12 @@ mod tests {
     fn not_add_torrent_code_resolves_to_failed_opening() {
         let url = static_for_error(&api_error("notAddTorrent"), &params()).expect("static video");
         assert_eq!(url, Resolved::Message(StaticResponse::FailedOpening));
+    }
+
+    #[test]
+    fn infringing_file_code_resolves_to_failed_infringement() {
+        let url = static_for_error(&api_error("infringingFile"), &params()).expect("static video");
+        assert_eq!(url, Resolved::Message(StaticResponse::FailedInfringement));
     }
 
     #[test]
