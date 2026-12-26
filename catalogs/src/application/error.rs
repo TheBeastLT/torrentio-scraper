@@ -1,6 +1,6 @@
 use crate::domain::SourceError;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CatalogError {
     #[error(transparent)]
     Source(#[from] SourceError),

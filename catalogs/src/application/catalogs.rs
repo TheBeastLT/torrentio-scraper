@@ -1,8 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use super::{
     error::{CatalogError, HandlerError},
@@ -10,8 +12,8 @@ use super::{
 };
 use crate::{
     domain::{
-        CacheStore, Catalog, DEFAULT_GENRE, DEFAULT_PROVIDERS, IdQuery, IdRepository, MetadataSource, date_range,
-        find_catalog, normalize_genre,
+        CacheStore, Catalog, DEFAULT_GENRE, DEFAULT_PROVIDERS, IdQuery, IdRepository, MetadataSource, SourceError,
+        date_range, find_catalog, normalize_genre,
     },
     infrastructure::metrics::Metrics,
 };
@@ -58,10 +60,13 @@ pub struct CatalogResponse {
     pub stale_error: Option<u32>,
 }
 
+type PendingIds = HashMap<String, Arc<OnceCell<Result<Vec<String>, CatalogError>>>>;
+
 pub struct Catalogs {
     ids: Arc<dyn IdRepository>,
+    pending_ids: Arc<Mutex<PendingIds>>,
     metadata: Arc<dyn MetadataSource>,
-    store: Option<Arc<dyn CacheStore>>,
+    cache: Cache,
     metrics: Metrics,
     limiter: Limiter,
     settings: Settings,
@@ -95,7 +100,8 @@ impl Catalogs {
         settings: Settings,
     ) -> Self {
         let limiter = Limiter::new(settings.max_concurrent, settings.queue_size, metrics.clone());
-        Self { ids, metadata, store, metrics, limiter, settings }
+        let cache = Cache { store, metrics: metrics.clone() };
+        Self { ids, pending_ids: Arc::default(), metadata, cache, metrics, limiter, settings }
     }
 
     pub fn repository(&self) -> &dyn IdRepository {
@@ -124,7 +130,7 @@ impl Catalogs {
         };
         let providers: Vec<String> = DEFAULT_PROVIDERS.iter().map(|provider| (*provider).to_owned()).collect();
         let page = Page { catalog, providers: &providers, genre: normalize_genre(genre), offset, now };
-        let result = self.limiter.run(self.cached("catalog", &page.key_at(offset), self.build(&page))).await;
+        let result = self.limiter.run(self.cache.cached("catalog", &page.key_at(offset), self.build(&page))).await;
         Ok(match result {
             Ok(metas) => {
                 self.metrics.catalog_request(catalog.id, if metas.is_empty() { "empty" } else { "ok" });
@@ -155,12 +161,25 @@ impl Catalogs {
             providers: page.providers.to_vec(),
             range: date_range(page.genre, page.now),
         };
-        let ids_key = format!("ids|{}", page.key());
-        let ids: Vec<String> = self.cached("ids", &ids_key, async { Ok(self.ids.top_ids(&query).await?) }).await?;
+        let ids = self.top_ids(format!("ids|{}", page.key()), query).await?;
         let start = cursor.and_then(|cursor| ids.iter().position(|id| *id == cursor)).map_or(0, |index| index + 1);
         let mut metas = self.metadata.metas(&ids[start..], page.catalog.kind).await?;
         metas.truncate(page.catalog.page_size);
         Ok(metas)
+    }
+
+    async fn top_ids(&self, key: String, query: IdQuery) -> Result<Vec<String>, CatalogError> {
+        let (ids, cache, pending) = (Arc::clone(&self.ids), self.cache.clone(), Arc::clone(&self.pending_ids));
+        let shared = Arc::clone(pending.lock().entry(key.clone()).or_default());
+        let query_task = tokio::spawn(async move {
+            let run = async || {
+                let result = cache.cached("ids", &key, async { Ok(ids.top_ids(&query).await?) }).await;
+                pending.lock().remove(&key);
+                result
+            };
+            shared.get_or_init(run).await.clone()
+        });
+        query_task.await.map_err(|error| SourceError(error.to_string()))?
     }
 
     async fn cursor(&self, page: &Page<'_>) -> Result<Option<String>, CatalogError> {
@@ -169,7 +188,7 @@ impl Catalogs {
         }
         let previous = page.offset.map(|offset| offset.saturating_sub(page.catalog.page_size as i64));
         let metas: Vec<Value> =
-            self.lookup("catalog", &page.key_at(previous)).await?.ok_or(CatalogError::CursorNotFound)?;
+            self.cache.lookup("catalog", &page.key_at(previous)).await?.ok_or(CatalogError::CursorNotFound)?;
         metas
             .last()
             .and_then(|meta| meta.get("id"))
@@ -178,7 +197,15 @@ impl Catalogs {
             .map(Some)
             .ok_or(CatalogError::CursorNotFound)
     }
+}
 
+#[derive(Clone)]
+struct Cache {
+    store: Option<Arc<dyn CacheStore>>,
+    metrics: Metrics,
+}
+
+impl Cache {
     async fn lookup<T: DeserializeOwned>(&self, cache: &str, key: &str) -> Result<Option<T>, CatalogError> {
         let Some(store) = &self.store else {
             return Ok(None);
@@ -243,7 +270,11 @@ mod tests {
     }
 
     fn fixture(count: usize, with_store: bool) -> Fixture {
-        let ids = Arc::new(FakeIds::with_count(count));
+        fixture_with(FakeIds::with_count(count), with_store)
+    }
+
+    fn fixture_with(ids: FakeIds, with_store: bool) -> Fixture {
+        let ids = Arc::new(ids);
         let metadata = Arc::new(FakeMetadata::default());
         let store = Arc::new(FakeStore::default());
         let metrics = Metrics::new();
@@ -384,6 +415,42 @@ mod tests {
         fixture.catalogs.catalog_at("top-movies", &Extra::default(), now()).await.unwrap();
         fixture.catalogs.catalog_at("top-movies", &extra(None, Some("20")), now()).await.unwrap();
         assert_eq!(fixture.ids.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retry_reuses_the_ids_query_of_a_dropped_request() {
+        let fixture = fixture_with(FakeIds::gated(45), true);
+        let extra = Extra::default();
+        tokio::select! {
+            biased;
+            _ = fixture.catalogs.catalog_at("top-movies", &extra, now()) => panic!("the ids query is still gated"),
+            () = tokio::task::yield_now() => {}
+        }
+        fixture.ids.open_gate();
+        let retry = fixture.catalogs.catalog_at("top-movies", &extra, now()).await.unwrap();
+        assert_eq!(meta_ids(&retry)[0], "tt1");
+        assert_eq!(fixture.ids.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_requests_share_one_ids_query() {
+        let fixture = fixture_with(FakeIds::gated(45), true);
+        let extra = Extra::default();
+        let (first, second, ()) = tokio::join!(
+            fixture.catalogs.catalog_at("top-movies", &extra, now()),
+            fixture.catalogs.catalog_at("top-movies", &extra, now()),
+            async { fixture.ids.open_gate() },
+        );
+        assert_eq!(meta_ids(&first.unwrap()), meta_ids(&second.unwrap()));
+        assert_eq!(fixture.ids.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_ids_queries_run_again_on_the_next_request() {
+        let fixture = fixture_with(FakeIds { fail: true, ..FakeIds::default() }, true);
+        fixture.catalogs.catalog_at("top-movies", &Extra::default(), now()).await.unwrap();
+        fixture.catalogs.catalog_at("top-movies", &Extra::default(), now()).await.unwrap();
+        assert_eq!(fixture.ids.calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

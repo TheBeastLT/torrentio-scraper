@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::{Catalogs, Settings};
 use crate::{
@@ -14,11 +15,20 @@ pub struct FakeIds {
     pub ids: Vec<String>,
     pub calls: Mutex<Vec<IdQuery>>,
     pub fail: bool,
+    pub gate: Option<Semaphore>,
 }
 
 impl FakeIds {
     pub fn with_count(count: usize) -> Self {
         Self { ids: (1..=count).map(|n| format!("tt{n}")).collect(), ..Self::default() }
+    }
+
+    pub fn gated(count: usize) -> Self {
+        Self { gate: Some(Semaphore::new(0)), ..Self::with_count(count) }
+    }
+
+    pub fn open_gate(&self) {
+        self.gate.as_ref().unwrap().add_permits(1);
     }
 }
 
@@ -26,6 +36,9 @@ impl FakeIds {
 impl IdRepository for FakeIds {
     async fn top_ids(&self, query: &IdQuery) -> Result<Vec<String>, SourceError> {
         self.calls.lock().unwrap().push(query.clone());
+        if let Some(gate) = &self.gate {
+            let _open = gate.acquire().await.unwrap();
+        }
         if self.fail {
             return Err(SourceError("database down".to_owned()));
         }
